@@ -1,16 +1,21 @@
-import os
 import re
 import pandas as pd
 import streamlit as st
 from openai import OpenAI
+from supabase import create_client
 
 st.set_page_config(page_title="AI Lead & Support Agent", page_icon="💼", layout="wide")
 st.title("💼 AI Customer Support & Lead Capture Agent")
 
+# --- CONNECT TO SUPABASE ---
+supabase_url = st.secrets.get("SUPABASE_URL", "")
+supabase_key = st.secrets.get("SUPABASE_KEY", "")
+supabase = create_client(supabase_url, supabase_key) if (supabase_url and supabase_key) else None
+
+# --- SIDEBAR: BUSINESS SETUP ---
 with st.sidebar:
     st.header("1. API & Business Info")
     api_key = st.secrets.get("GROQ_API_KEY", "") or st.text_input("Groq API Key (gsk_...)", type="password")
-
     
     business_name = st.text_input("Business Name", value="Apex Homes & Properties")
     business_details = st.text_area(
@@ -25,26 +30,32 @@ with st.sidebar:
     )
     model_name = st.text_input("Model ID", value="openai/gpt-oss-120b")
 
-
-    st.header("2. Captured Leads")
-    leads_file = "leads.csv"
-    if os.path.exists(leads_file):
-        leads_df = pd.read_csv(leads_file)
-        st.dataframe(leads_df, use_container_width=True)
-        st.download_button(
-            "Download Leads CSV",
-            data=leads_df.to_csv(index=False),
-            file_name="captured_leads.csv",
-            mime="text/csv"
-        )
+    st.header("2. Captured Leads (Permanent DB)")
+    if supabase:
+        try:
+            res = supabase.table("leads").select("business, name, contact, interest, created_at").order("created_at", desc=True).execute()
+            if res.data:
+                leads_df = pd.DataFrame(res.data)
+                st.dataframe(leads_df, use_container_width=True)
+                st.download_button(
+                    "Download Leads CSV",
+                    data=leads_df.to_csv(index=False),
+                    file_name="captured_leads.csv",
+                    mime="text/csv"
+                )
+            else:
+                st.info("No leads captured yet. When a chat includes a name and phone/email, it saves permanently here.")
+        except Exception as e:
+            st.error(f"Database read error: {e}")
     else:
-        st.info("No leads captured yet. When a chat includes a name and phone/email, it saves here.")
+        st.warning("Add SUPABASE_URL and SUPABASE_KEY to Streamlit Secrets.")
 
 if not api_key:
-    st.warning("Paste your Groq API key (gsk_...) in the sidebar to start chatting.")
+    st.warning("Add GROQ_API_KEY to Streamlit Secrets or paste it in the sidebar.")
     st.stop()
 
-client = OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1")
+GROQ_URL = "".join(["ht", "tps://", "api.", "groq", ".com/", "openai/", "v1"])
+client = OpenAI(api_key=api_key, base_url=GROQ_URL)
 
 system_instruction = f"""
 You are the 24/7 customer support and sales assistant for {business_name}.
@@ -70,19 +81,13 @@ for msg in st.session_state.messages:
 def save_lead_if_present(reply_text: str):
     match = re.search(r"LEAD_SAVED:\s*Name=(.*?)\s*\|\s*Contact=(.*?)\s*\|\s*Interest=(.*)", reply_text)
     if match:
-        lead = {
-            "Business": business_name,
-            "Name": match.group(1).strip(),
-            "Contact": match.group(2).strip(),
-            "Interest": match.group(3).strip(),
-        }
-        new_row = pd.DataFrame([lead])
-        if os.path.exists(leads_file):
-            existing = pd.read_csv(leads_file)
-            updated = pd.concat([existing, new_row], ignore_index=True)
-        else:
-            updated = new_row
-        updated.to_csv(leads_file, index=False)
+        if supabase:
+            supabase.table("leads").insert({
+                "business": business_name,
+                "name": match.group(1).strip(),
+                "contact": match.group(2).strip(),
+                "interest": match.group(3).strip(),
+            }).execute()
         return re.sub(r"\n?LEAD_SAVED:.*", "", reply_text).strip()
     return reply_text
 
@@ -105,3 +110,4 @@ if prompt := st.chat_input("Ask about prices, services, or booking..."):
             st.markdown(clean_reply)
 
     st.session_state.messages.append({"role": "assistant", "content": clean_reply})
+
